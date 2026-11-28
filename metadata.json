@@ -1,0 +1,6 @@
+{
+  "name": "MedMind",
+  "description": "AI-Powered Medical Learning Platform: Source-grounded tutoring, enumeration-first structured recall, rubric answer evaluation, FSRS spaced repetition, and adaptive mastery tracking.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

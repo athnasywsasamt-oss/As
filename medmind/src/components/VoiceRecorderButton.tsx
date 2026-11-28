@@ -1,0 +1,473 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Loader2, Mic, Pause, Play, RotateCcw, Square } from 'lucide-react';
+import { audioApi } from '../services/api';
+
+interface VoiceRecorderButtonProps {
+  onTranscribed: (text: string) => void;
+  onError?: (message: string) => void;
+  disabled?: boolean;
+  label?: string;
+  compact?: boolean;
+  allowPause?: boolean;
+}
+
+type StopReason = 'rotate' | 'pause' | 'finish' | 'discard';
+
+function getPreferredMimeType(): string {
+  if (typeof MediaRecorder === 'undefined') return 'audio/webm';
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ];
+  for (const mime of candidates) {
+    if (MediaRecorder.isTypeSupported(mime)) {
+      return mime;
+    }
+  }
+  return 'audio/webm';
+}
+
+function createVoiceMediaRecorder(stream: MediaStream, mimeType: string): MediaRecorder {
+  try {
+    return new MediaRecorder(stream, {
+      mimeType,
+      audioBitsPerSecond: 24000,
+    });
+  } catch {
+    try {
+      return new MediaRecorder(stream, { mimeType });
+    } catch {
+      return new MediaRecorder(stream);
+    }
+  }
+}
+
+function formatDuration(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
+  onTranscribed,
+  onError,
+  disabled = false,
+  label = 'Speak',
+  compact = false,
+  allowPause = false,
+}) => {
+  const [isRecording, setIsRecording] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [readySegments, setReadySegments] = useState(0);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const mimeTypeRef = useRef<string>('audio/webm');
+  const timerRef = useRef<number | null>(null);
+  const vadTimerRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const silenceTicksRef = useRef<number>(0);
+  const segmentStartTimeRef = useRef<number>(0);
+  const isRotatingRef = useRef<boolean>(false);
+  const stopReasonMapRef = useRef<WeakMap<MediaRecorder, StopReason>>(new WeakMap());
+  const segmentPromisesRef = useRef<Promise<string>[]>([]);
+  const sessionTokenRef = useRef<number>(0);
+  const isPausedRef = useRef<boolean>(false);
+
+  const cleanupStream = () => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (vadTimerRef.current !== null) {
+      window.clearInterval(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+      analyserRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    isPausedRef.current = false;
+    isRotatingRef.current = false;
+  };
+
+  useEffect(() => {
+    return () => {
+      sessionTokenRef.current += 1;
+      cleanupStream();
+    };
+  }, []);
+
+  const transcribeSegmentBlob = async (
+    blob: Blob,
+    mimeType: string,
+    token: number,
+  ): Promise<string> => {
+    if (blob.size < 350 || token !== sessionTokenRef.current) {
+      return '';
+    }
+    const cleanMime = (mimeType || 'audio/webm').split(';')[0].trim();
+    const data = await audioApi.transcribe(blob, cleanMime);
+    if (token !== sessionTokenRef.current) return '';
+    const text = (data.text || '').trim();
+    if (text) {
+      setReadySegments((prev) => prev + 1);
+    }
+    return text;
+  };
+
+  const finalizeSession = async (token: number) => {
+    cleanupStream();
+    setIsRecording(false);
+    setIsPaused(false);
+    setElapsedSeconds(0);
+    setIsTranscribing(true);
+
+    try {
+      const results = await Promise.all(segmentPromisesRef.current);
+      if (token !== sessionTokenRef.current) return;
+      const joined = results
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!joined) {
+        onError?.('No clear speech detected in the recording.');
+        return;
+      }
+      onTranscribed(joined);
+    } catch (err) {
+      if (token === sessionTokenRef.current) {
+        onError?.(
+          err instanceof Error ? err.message : 'Unable to transcribe spoken audio right now.',
+        );
+      }
+    } finally {
+      if (token === sessionTokenRef.current) {
+        segmentPromisesRef.current = [];
+        setReadySegments(0);
+        setIsTranscribing(false);
+      }
+    }
+  };
+
+  const startSegmentRecorder = (stream: MediaStream, mimeType: string, token: number) => {
+    const recorder = createVoiceMediaRecorder(stream, mimeType);
+    const localChunks: Blob[] = [];
+    segmentStartTimeRef.current = Date.now();
+    silenceTicksRef.current = 0;
+
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        localChunks.push(event.data);
+      }
+    };
+
+    recorder.onstop = () => {
+      const reason = stopReasonMapRef.current.get(recorder) || 'finish';
+      const finalMime = (recorder.mimeType || mimeType || 'audio/webm').split(';')[0];
+      const segmentBlob = new Blob(localChunks, { type: finalMime });
+
+      if (reason === 'discard' || token !== sessionTokenRef.current) {
+        if (reason === 'discard') {
+          cleanupStream();
+          setIsRecording(false);
+          setIsPaused(false);
+          setElapsedSeconds(0);
+          setReadySegments(0);
+          segmentPromisesRef.current = [];
+        }
+        return;
+      }
+
+      if (segmentBlob.size >= 350) {
+        const p = transcribeSegmentBlob(segmentBlob, finalMime, token);
+        segmentPromisesRef.current.push(p);
+      }
+
+      if (reason === 'rotate') {
+        isRotatingRef.current = false;
+        // If browser could not spawn overlap recorder earlier, start next one immediately now
+        if (
+          !mediaRecorderRef.current &&
+          streamRef.current &&
+          !isPausedRef.current &&
+          token === sessionTokenRef.current
+        ) {
+          startSegmentRecorder(streamRef.current, mimeTypeRef.current, token);
+        }
+      } else if (reason === 'pause') {
+        mediaRecorderRef.current = null;
+      } else if (reason === 'finish') {
+        void finalizeSession(token);
+      }
+    };
+
+    mediaRecorderRef.current = recorder;
+    recorder.start(250);
+  };
+
+  const rotateActiveSegment = () => {
+    const active = mediaRecorderRef.current;
+    const stream = streamRef.current;
+    const token = sessionTokenRef.current;
+    if (!active || active.state !== 'recording' || !stream || isPausedRef.current || isRotatingRef.current) {
+      return;
+    }
+    isRotatingRef.current = true;
+    stopReasonMapRef.current.set(active, 'rotate');
+
+    // Start overlapping next recorder right before stopping current one to eliminate syllable gaps when supported
+    let overlapped = false;
+    try {
+      startSegmentRecorder(stream, mimeTypeRef.current, token);
+      overlapped = true;
+    } catch {
+      mediaRecorderRef.current = null;
+    }
+
+    try {
+      active.stop();
+    } catch {
+      isRotatingRef.current = false;
+      if (!overlapped && streamRef.current) {
+        startSegmentRecorder(streamRef.current, mimeTypeRef.current, token);
+      }
+    }
+  };
+
+  const stopRecording = (discard = false) => {
+    const token = sessionTokenRef.current;
+    const active = mediaRecorderRef.current;
+
+    if (discard) {
+      sessionTokenRef.current += 1;
+      if (active && active.state !== 'inactive') {
+        stopReasonMapRef.current.set(active, 'discard');
+        try {
+          active.stop();
+        } catch {
+          // ignore
+        }
+      }
+      cleanupStream();
+      segmentPromisesRef.current = [];
+      setIsRecording(false);
+      setIsPaused(false);
+      setElapsedSeconds(0);
+      setReadySegments(0);
+      return;
+    }
+
+    if (active && active.state !== 'inactive') {
+      stopReasonMapRef.current.set(active, 'finish');
+      setIsRecording(false);
+      setIsPaused(false);
+      active.stop();
+      return;
+    }
+
+    // Already paused & flushed current segment -> finalize immediately!
+    void finalizeSession(token);
+  };
+
+  const togglePause = () => {
+    const token = sessionTokenRef.current;
+    const active = mediaRecorderRef.current;
+
+    if (!isPausedRef.current) {
+      // Flush current segment immediately so it transcribes in the background while student thinks
+      isPausedRef.current = true;
+      setIsPaused(true);
+      if (active && active.state === 'recording') {
+        stopReasonMapRef.current.set(active, 'pause');
+        active.stop();
+      }
+    } else if (streamRef.current) {
+      isPausedRef.current = false;
+      setIsPaused(false);
+      startSegmentRecorder(streamRef.current, mimeTypeRef.current, token);
+    }
+  };
+
+  const startRecording = async () => {
+    if (disabled || isTranscribing) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      onError?.('Voice recording is not supported in this browser.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+
+      const token = ++sessionTokenRef.current;
+      const mimeType = getPreferredMimeType();
+      streamRef.current = stream;
+      mimeTypeRef.current = mimeType;
+      segmentPromisesRef.current = [];
+      isPausedRef.current = false;
+      isRotatingRef.current = false;
+      setReadySegments(0);
+      setElapsedSeconds(0);
+      setIsPaused(false);
+      setIsRecording(true);
+
+      startSegmentRecorder(stream, mimeType, token);
+
+      // Lightweight silence detector to pipeline long recordings cleanly at natural breath pauses
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          audioCtxRef.current = ctx;
+          analyserRef.current = analyser;
+          const pcmBuf = new Uint8Array(analyser.fftSize);
+
+          vadTimerRef.current = window.setInterval(() => {
+            if (isPausedRef.current || !mediaRecorderRef.current || mediaRecorderRef.current.state !== 'recording') {
+              return;
+            }
+            const segAgeMs = Date.now() - segmentStartTimeRef.current;
+            if (segAgeMs < 11000) return;
+
+            analyser.getByteTimeDomainData(pcmBuf);
+            let sumSq = 0;
+            for (let i = 0; i < pcmBuf.length; i++) {
+              const norm = (pcmBuf[i] - 128) / 128;
+              sumSq += norm * norm;
+            }
+            const rms = Math.sqrt(sumSq / pcmBuf.length);
+            if (rms < 0.016) {
+              silenceTicksRef.current += 1;
+            } else {
+              silenceTicksRef.current = 0;
+            }
+
+            // Flush segment cleanly on a ~450ms natural pause after >=11s, or hard-rotate at 24s
+            if (silenceTicksRef.current >= 3 || segAgeMs >= 24000) {
+              rotateActiveSegment();
+            }
+          }, 150);
+        }
+      } catch {
+        // Fallback timer-only segmentation when WebAudio Analyser is unavailable
+      }
+
+      timerRef.current = window.setInterval(() => {
+        if (!isPausedRef.current) {
+          setElapsedSeconds((prev) => prev + 1);
+          const segAgeMs = Date.now() - segmentStartTimeRef.current;
+          if (!analyserRef.current && segAgeMs >= 20000) {
+            rotateActiveSegment();
+          }
+        }
+      }, 1000);
+    } catch {
+      cleanupStream();
+      setIsRecording(false);
+      onError?.('Microphone access denied. Please allow microphone permission to speak.');
+    }
+  };
+
+  if (isRecording) {
+    return (
+      <div className="inline-flex flex-wrap items-center gap-1.5 shrink-0">
+        {allowPause && (
+          <button
+            type="button"
+            onClick={togglePause}
+            className={`inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 font-medium text-amber-900 transition-colors hover:bg-amber-100 whitespace-nowrap ${
+              compact ? 'h-9 px-2.5 text-xs' : 'h-11 px-3 text-xs'
+            }`}
+            title={isPaused ? 'Resume recording' : 'Pause & transcribe segment so far'}
+          >
+            {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+            <span>{isPaused ? 'Resume' : 'Pause'}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => stopRecording(false)}
+          className={`inline-flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 font-medium text-red-800 transition-colors hover:bg-red-100 whitespace-nowrap ${
+            compact ? 'h-9 px-3 text-xs' : 'h-11 px-3.5 text-xs'
+          }`}
+          aria-label="Finish speaking turn"
+        >
+          <Square className="h-3.5 w-3.5 fill-red-700 text-red-700" />
+          <span>{isPaused ? 'Finish' : 'Done'}</span>
+          <span className="font-mono tabular-nums text-red-900">
+            {formatDuration(elapsedSeconds)}
+          </span>
+          {readySegments > 0 && (
+            <span className="font-mono text-[10px] text-teal-800 tabular-nums">
+              · {readySegments} ready
+            </span>
+          )}
+        </button>
+
+        {allowPause && (
+          <button
+            type="button"
+            onClick={() => stopRecording(true)}
+            className={`inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:bg-slate-50 hover:text-slate-800 ${
+              compact ? 'h-9 w-9' : 'h-11 w-11'
+            }`}
+            title="Discard & repeat recording"
+            aria-label="Discard recording"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={disabled || isTranscribing}
+      onClick={() => void startRecording()}
+      className={`inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white font-medium text-slate-700 transition-colors hover:border-teal-600 hover:text-teal-800 disabled:opacity-50 whitespace-nowrap shrink-0 ${
+        compact ? 'h-9 px-3 text-xs' : 'h-11 px-3.5 text-xs'
+      }`}
+      title="Record spoken medical response"
+    >
+      {isTranscribing ? (
+        <>
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-700" />
+          <span>Transcribing...</span>
+        </>
+      ) : (
+        <>
+          <Mic className="h-3.5 w-3.5 text-teal-700" />
+          <span>{label}</span>
+        </>
+      )}
+    </button>
+  );
+};

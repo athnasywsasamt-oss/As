@@ -1,3 +1,4 @@
+
 name: Build MedMind APK
 
 on:
@@ -39,11 +40,10 @@ jobs:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
       - name: Add Android platform
-        run: npx cap add android
+        run: |
+          rm -rf android
+          npx cap add android
 
-      - name: Add Android platform
-        run: npx cap add android
-        
       - name: Add microphone permission
         run: |
           sed -i '/<application/i\    <uses-permission android:name="android.permission.RECORD_AUDIO" />' android/app/src/main/AndroidManifest.xml

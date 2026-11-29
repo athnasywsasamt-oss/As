@@ -44,9 +44,10 @@ jobs:
           rm -rf android
           npx cap add android
 
-      - name: Add microphone permission
+      - name: Add microphone permissions
         run: |
           sed -i '/<application/i\    <uses-permission android:name="android.permission.RECORD_AUDIO" />' android/app/src/main/AndroidManifest.xml
+          sed -i '/<application/i\    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />' android/app/src/main/AndroidManifest.xml
 
       - name: Sync Capacitor
         run: npx cap sync android

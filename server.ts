@@ -2852,7 +2852,14 @@ ${sourceBlock}${visualsBlock}`,
               // Cache working fallback index so future turns skip failing model probes immediately
               cachedTranscribeStartIdx = idx + 1;
             }
-            const isRetryable = isUnsupportedModel || isTransientHighDemandError(err);
+            const isAudioProcessingError =
+  msg.toLowerCase().includes('unable to process input audio') ||
+  msg.toLowerCase().includes('audio data is empty or corrupted');
+
+const isRetryable =
+  isUnsupportedModel ||
+  isTransientHighDemandError(err) ||
+  isAudioProcessingError;
             if (!isRetryable) {
               throw err;
             }

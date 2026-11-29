@@ -1,3 +1,4 @@
+
 {
   "name": "react-example",
   "private": true,
@@ -15,6 +16,8 @@
     "@google/genai": "^3.6.1",
     "@capacitor/android": "^8.6.3",
     "@capacitor/core": "^8.6.3",
+    "@capgo/capacitor-audio-recorder": "^8.3.5",
+    "@capacitor/filesystem": "^8.0.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",

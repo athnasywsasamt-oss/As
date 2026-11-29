@@ -240,7 +240,21 @@ export async function apiRequest<T>(
     return (parsed ?? {}) as T;
   };
 
-  return attempt(retryOnHtml);
+  try {
+  return await attempt(retryOnHtml);
+} catch (err) {
+  if (err instanceof ApiError) {
+    throw err;
+  }
+
+  const error = err instanceof Error ? err : new Error(String(err));
+
+  throw new ApiError(
+    `Network error: ${error.name}: ${error.message} | URL: ${url}`,
+    0,
+    err,
+  );
+  }
 }
 
 export function apiGet<T>(

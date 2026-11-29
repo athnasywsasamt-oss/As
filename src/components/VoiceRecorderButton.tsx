@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, Pause, Play, RotateCcw, Square } from 'lucide-react';
 import { audioApi } from '../services/api';
+import { Capacitor } from '@capacitor/core';
+import { CapacitorAudioRecorder } from '@capgo/capacitor-audio-recorder';
+import { Filesystem } from '@capacitor/filesystem';
 
 interface VoiceRecorderButtonProps {
   onTranscribed: (text: string) => void;
@@ -49,6 +52,20 @@ function formatDuration(seconds: number): string {
   const secs = seconds % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
+function isNativeAndroid(): boolean {
+  return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+
+  return new Blob([bytes], { type: mimeType });
+}
 
 export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
   onTranscribed,
@@ -78,6 +95,7 @@ export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
   const segmentPromisesRef = useRef<Promise<string>[]>([]);
   const sessionTokenRef = useRef<number>(0);
   const isPausedRef = useRef<boolean>(false);
+  const nativeRecordingRef = useRef(false);
 
   const cleanupStream = () => {
     if (timerRef.current !== null) {
@@ -100,6 +118,7 @@ export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
     mediaRecorderRef.current = null;
     isPausedRef.current = false;
     isRotatingRef.current = false;
+    nativeRecordingRef.current = false;
   };
 
   useEffect(() => {
@@ -127,6 +146,92 @@ export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
     return text;
   };
 
+  const stopNativeRecording = async (discard = false) => {
+  const token = sessionTokenRef.current;
+
+  if (discard) {
+    sessionTokenRef.current += 1;
+
+    try {
+      await CapacitorAudioRecorder.cancelRecording();
+    } catch {}
+
+    cleanupStream();
+    setIsRecording(false);
+    setIsPaused(false);
+    setElapsedSeconds(0);
+    setReadySegments(0);
+    return;
+  }
+
+  if (!nativeRecordingRef.current) return;
+
+  nativeRecordingRef.current = false;
+  setIsRecording(false);
+  setIsPaused(false);
+  setIsTranscribing(true);
+
+  try {
+    let uri = '';
+
+    try {
+      const result = await CapacitorAudioRecorder.stopRecording();
+      uri = result.uri || '';
+    } catch (err) {
+      const data = (err as { data?: { uri?: string } })?.data;
+      uri = data?.uri || '';
+
+      if (!uri) throw err;
+    }
+
+    cleanupStream();
+
+    if (!uri) {
+      throw new Error('Android recorder did not return an audio file.');
+    }
+
+    const file = await Filesystem.readFile({ path: uri });
+
+    if (typeof file.data !== 'string' || !file.data) {
+      throw new Error('Could not read the recorded audio file.');
+    }
+
+    const blob = base64ToBlob(file.data, 'audio/mp4');
+
+    if (blob.size < 350) {
+      throw new Error(`Recorded audio is too small: ${blob.size} bytes.`);
+    }
+
+    const result = await audioApi.transcribe(blob, 'audio/mp4');
+
+    if (token !== sessionTokenRef.current) return;
+
+    const text = (result.text || '').trim();
+
+    if (!text) {
+      onError?.('No clear speech detected in the recording.');
+      return;
+    }
+
+    setReadySegments(1);
+    onTranscribed(text);
+  } catch (err) {
+    if (token === sessionTokenRef.current) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      onError?.(`Native audio error: ${error.message}`);
+    }
+  } finally {
+    cleanupStream();
+
+    if (token === sessionTokenRef.current) {
+      setIsTranscribing(false);
+      setIsRecording(false);
+      setIsPaused(false);
+      setElapsedSeconds(0);
+    }
+  }
+};
+  
   const finalizeSession = async (token: number) => {
     cleanupStream();
     setIsRecording(false);
@@ -250,6 +355,10 @@ export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
   };
 
   const stopRecording = (discard = false) => {
+if (nativeRecordingRef.current) {
+  void stopNativeRecording(discard);
+  return;
+}
     const token = sessionTokenRef.current;
     const active = mediaRecorderRef.current;
 

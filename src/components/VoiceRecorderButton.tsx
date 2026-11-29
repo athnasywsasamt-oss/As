@@ -386,10 +386,13 @@ export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
           }
         }
       }, 1000);
-    } catch {
+    } catch (err) {
       cleanupStream();
       setIsRecording(false);
-      onError?.('Microphone access denied. Please allow microphone permission to speak.');
+
+      const error = err instanceof Error ? err : new Error(String(err));
+
+      onError?.(`Microphone error: ${error.name}: ${error.message}`);
     }
   };
 

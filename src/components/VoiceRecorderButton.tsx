@@ -118,7 +118,17 @@ export const VoiceRecorderButton: React.FC<VoiceRecorderButtonProps> = ({
       return '';
     }
     const cleanMime = (mimeType || 'audio/webm').split(';')[0].trim();
-    const data = await audioApi.transcribe(blob, cleanMime);
+    let data: { text?: string };
+
+try {
+  data = await audioApi.transcribe(blob, cleanMime);
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+
+  throw new Error(
+    `Transcription failed: ${message} | Audio size: ${blob.size} bytes | Blob MIME: ${blob.type} | Sent MIME: ${cleanMime}`
+  );
+}
     if (token !== sessionTokenRef.current) return '';
     const text = (data.text || '').trim();
     if (text) {
